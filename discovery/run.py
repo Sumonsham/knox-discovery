@@ -7,6 +7,7 @@ gh_meta/config), or the one job named in the JOB input.
 import json
 import os
 import sys
+import time
 
 import firebase_admin
 from firebase_admin import credentials, firestore
@@ -27,7 +28,8 @@ def main():
     gh = GitHub(os.environ.get("GITHUB_TOKEN"), os.path.join(".cache", "etags.json"))
     engine = Engine(db, gh)
     cfg = engine.config()
-    sample = int(cfg.get("sample", 6))
+    sample = min(max(int(cfg.get("sample", 3)), 1), 3)
+    print(f"[startup] stream validation sample per repository: {sample}", flush=True)
 
     job = (os.environ.get("JOB") or "due").strip()
     jobs = ["discovery", "activity", "playlists", "recheck"]
@@ -42,8 +44,12 @@ def main():
         print("Nothing due.")
         engine.db.collection("gh_meta").document("config").set(
             {"runner": "github-actions", "runnerSeenAt": firestore.SERVER_TIMESTAMP}, merge=True)
-    for j in todo:
+    for index, j in enumerate(todo, 1):
+        started_at = time.monotonic()
+        print(f"[runner] starting job {index}/{len(todo)}: {j}", flush=True)
         engine.run(j, sample)
+        elapsed = time.monotonic() - started_at
+        print(f"[runner] finished job {j} in {elapsed:.1f}s", flush=True)
 
     # Short dramas (needs the YOUTUBE_API_KEY secret).
     yt_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
@@ -54,6 +60,7 @@ def main():
             from datetime import datetime, timezone
             started = datetime.now(timezone.utc)
             try:
+                print("[dramas] starting YouTube drama discovery", flush=True)
                 summary = de.run()
                 ok = True
             except Exception as e:  # logged, never crashes the run
@@ -63,7 +70,7 @@ def main():
     elif job == "dramas":
         print("YOUTUBE_API_KEY secret is missing — see README.md")
     gh.save()
-    print(f"GitHub requests used: {gh.sent}")
+    print(f"GitHub requests used: {gh.sent}", flush=True)
 
 
 if __name__ == "__main__":
