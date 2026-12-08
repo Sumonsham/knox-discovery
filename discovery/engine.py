@@ -1,10 +1,10 @@
-"""Knox TV — GitHub IPTV discovery engine (cloud runner for GitHub Actions).
+"""Knox TV — GitHub, GitHub Gist & GitLab IPTV discovery engine (cloud runner).
 
 Same rules as the app's lib/services/github_discovery/discovery_engine.dart:
-  * discovers repositories by search (no fixed list), records metadata;
+  * discovers repositories & gists by search across GitHub, Gist, and GitLab;
   * Activity score + Quality score;
   * statuses: active / watchlist / review / quarantined / archived / blocked;
-  * repos with usable playlists are auto-approved;
+  * repos/gists with usable playlists are auto-approved (paid filter disabled);
   * ETag caching, rate-limit handling, retries with exponential back-off;
   * real validation: manifest -> media playlist -> newest segment bytes;
   * every status change is written to gh_repos/{id}/events (history is kept);
@@ -35,6 +35,14 @@ QUERIES = [
     "hindi iptv",
     "topic:iptv",
     "topic:m3u",
+]
+
+GITLAB_QUERIES = [
+    "iptv",
+    "m3u8",
+    "bangla tv",
+    "hindi tv",
+    "india iptv",
 ]
 
 UTC = timezone.utc
@@ -171,14 +179,14 @@ def parse_m3u(text: str):
     return epg, out
 
 
-# =========================================================== HTTP: GitHub + streams
+# =========================================================== HTTP: GitHub, Gist, GitLab & streams
 
 class RateLimited(Exception):
     pass
 
 
 class GitHub:
-    """GitHub REST with token, ETag cache (file, restored by actions/cache), back-off."""
+    """HTTP client with GitHub token, public plain session (for GitLab), ETag cache, back-off."""
 
     def __init__(self, token: str | None, cache_path: str):
         self.s = requests.Session()
@@ -189,6 +197,14 @@ class GitHub:
         })
         if token:
             self.s.headers["Authorization"] = f"Bearer {token}"
+
+        # Plain session without GitHub auth headers (used for GitLab public API)
+        self.plain_s = requests.Session()
+        self.plain_s.headers.update({
+            "Accept": "application/json, text/plain, */*",
+            "User-Agent": "KnoxTV-Discovery-Action",
+        })
+
         self.cache_path = cache_path
         try:
             with open(cache_path, encoding="utf-8") as f:
@@ -206,7 +222,7 @@ class GitHub:
         with open(self.cache_path, "w", encoding="utf-8") as f:
             json.dump(self.cache, f)
 
-    def get(self, url: str, retries: int = 3):
+    def _request(self, session: requests.Session, url: str, retries: int = 3):
         """Returns (text, changed)."""
         cached = self.cache.get(url)
         delay = 2
@@ -214,7 +230,7 @@ class GitHub:
             headers = {"If-None-Match": cached["etag"]} if cached else {}
             try:
                 self.sent += 1
-                r = self.s.get(url, headers=headers, timeout=30)
+                r = session.get(url, headers=headers, timeout=30)
             except requests.RequestException:
                 if attempt >= retries:
                     raise
@@ -229,7 +245,11 @@ class GitHub:
                 if 0 < wait <= 120:  # short wait: sleep it off
                     time.sleep(wait + 2)
                     continue
-                raise RateLimited(f"GitHub rate limit until {datetime.fromtimestamp(reset, UTC).isoformat()}")
+                raise RateLimited(f"Rate limit until {datetime.fromtimestamp(reset, UTC).isoformat()}")
+            if r.status_code == 429 and attempt < retries:
+                time.sleep(delay * 2)
+                delay *= 2
+                continue
             if r.status_code >= 500 and attempt < retries:
                 time.sleep(delay)
                 delay *= 2
@@ -241,8 +261,17 @@ class GitHub:
             return text, True
         raise RuntimeError("unreachable")
 
+    def get(self, url: str, retries: int = 3):
+        return self._request(self.s, url, retries=retries)
+
     def json(self, url: str):
         return json.loads(self.get(url)[0])
+
+    def plain_get(self, url: str, retries: int = 3):
+        return self._request(self.plain_s, url, retries=retries)
+
+    def plain_json(self, url: str):
+        return json.loads(self.plain_get(url)[0])
 
 
 _TOKEN_PARAM = re.compile(r"[?&](token|expires|exp|hdnts|hdnea|e|st|wmsauthsign)=", re.I)
@@ -366,12 +395,32 @@ class Engine:
             self.history(job, started, False, msg)
             self.log(f"[{job}] FAILED: {msg}")
 
-    # ---------------------------------------------------- 1. discovery
+    # ---------------------------------------------------- 1. discovery (GitHub + Gist + GitLab)
     def discover(self, sample):
+        gh_added = self._discover_github()
+        gist_added = self._discover_gists()
+        gl_added = self._discover_gitlab()
+
+        for d in self.db.collection("gh_repos").where("activity", "==", None).limit(100).get():
+            try:
+                self.inspect(d.reference, d.to_dict())
+                fresh = d.reference.get()
+                self.sync_repo(fresh.reference, fresh.to_dict(), sample)
+            except Exception as e:
+                self.log(f"[discover-sync] skipped {d.id}: {str(e)[:120]}")
+
+        return f"{gh_added} GitHub repos, {gist_added} Gists, {gl_added} GitLab projects"
+
+    def _discover_github(self) -> int:
         seen, added = set(), 0
         for q in QUERIES:
             url = f"https://api.github.com/search/repositories?q={quote(q)}&sort=updated&order=desc&per_page=30"
-            for r in self.gh.json(url).get("items", []):
+            try:
+                items = self.gh.json(url).get("items", [])
+            except Exception as e:
+                self.log(f"[github-search] {q}: {str(e)[:100]}")
+                continue
+            for r in items:
                 full = r.get("full_name")
                 if not full or full in seen:
                     continue
@@ -379,30 +428,120 @@ class Engine:
                 ref = self.db.collection("gh_repos").document(repo_doc_id(full))
                 if ref.get().exists:
                     continue
-                ref.set({"fullName": full, "url": r.get("html_url"), "status": "review", "approved": False,
-                         "failCount": 0, "activity": None, "discoveredAt": self.SERVER})
-                self.event(ref, "", "review", f'discovered by search "{q}"')
+                ref.set({
+                    "fullName": full, "provider": "github", "url": r.get("html_url"),
+                    "status": "review", "approved": False,
+                    "failCount": 0, "activity": None, "discoveredAt": self.SERVER,
+                })
+                self.event(ref, "", "review", f'discovered on GitHub by "{q}"')
                 added += 1
-                if added >= 60:
+                if added >= 45:
                     break
-            if added >= 60:
+            if added >= 45:
                 break
             time.sleep(2)  # search API: 30 requests/minute with a token
-        for d in self.db.collection("gh_repos").where("activity", "==", None).limit(60).get():
-            self.inspect(d.reference, d.to_dict())
-            fresh = d.reference.get()
-            self.sync_repo(fresh.reference, fresh.to_dict(), sample)
-        return f"{added} new repositories"
+        return added
+
+    def _discover_gists(self) -> int:
+        seen, added = set(), 0
+        for page in range(1, 4):
+            url = f"https://api.github.com/gists/public?per_page=100&page={page}"
+            try:
+                gists = self.gh.json(url)
+            except Exception as e:
+                self.log(f"[gist-discover] page {page}: {str(e)[:100]}")
+                break
+            if not isinstance(gists, list) or not gists:
+                break
+            for g in gists:
+                gid = g.get("id")
+                if not gid or gid in seen:
+                    continue
+                seen.add(gid)
+                files = g.get("files") or {}
+                m3u_files = [
+                    fname for fname, info in files.items()
+                    if isinstance(info, dict)
+                    and re.search(r"\.m3u8?$", fname, re.I)
+                    and (info.get("size") or 0) < 20_000_000
+                ]
+                if not m3u_files:
+                    continue
+                owner = ((g.get("owner") or {}).get("login")) or "anonymous"
+                full = f"gist/{owner}/{gid[:8]}"
+                ref = self.db.collection("gh_repos").document(f"gist__{gid}")
+                if ref.get().exists:
+                    continue
+                ref.set({
+                    "fullName": full, "provider": "gist", "gistId": gid,
+                    "url": g.get("html_url"), "status": "review", "approved": False,
+                    "failCount": 0, "activity": None, "discoveredAt": self.SERVER,
+                })
+                self.event(ref, "", "review", f"discovered public Gist ({', '.join(m3u_files[:3])})")
+                added += 1
+                if added >= 25:
+                    break
+            if added >= 25:
+                break
+            time.sleep(1)
+        return added
+
+    def _discover_gitlab(self) -> int:
+        seen, added = set(), 0
+        for q in GITLAB_QUERIES:
+            url = f"https://gitlab.com/api/v4/projects?search={quote(q)}&order_by=last_activity_at&sort=desc&per_page=25"
+            try:
+                projects = self.gh.plain_json(url)
+            except Exception as e:
+                self.log(f"[gitlab-search] {q}: {str(e)[:100]}")
+                continue
+            if not isinstance(projects, list):
+                continue
+            for p in projects:
+                pid = p.get("id")
+                path_ns = p.get("path_with_namespace")
+                if not pid or not path_ns or pid in seen:
+                    continue
+                seen.add(pid)
+                full = f"gitlab/{path_ns}"
+                ref = self.db.collection("gh_repos").document(f"gitlab__{pid}")
+                if ref.get().exists:
+                    continue
+                ref.set({
+                    "fullName": full, "provider": "gitlab", "gitlabId": pid,
+                    "url": p.get("web_url"), "status": "review", "approved": False,
+                    "failCount": 0, "activity": None, "discoveredAt": self.SERVER,
+                })
+                self.event(ref, "", "review", f'discovered on GitLab by "{q}"')
+                added += 1
+                if added >= 30:
+                    break
+            if added >= 30:
+                break
+            time.sleep(1)
+        return added
 
     # ---------------------------------------------------- 2. activity
     def activity(self):
         n = 0
         for d in self.db.collection("gh_repos").where("status", "in", ["active", "watchlist", "review", "quarantined"]).get():
-            self.inspect(d.reference, d.to_dict())
-            n += 1
+            try:
+                self.inspect(d.reference, d.to_dict())
+                n += 1
+            except Exception as e:
+                self.log(f"[activity] skipped {d.id}: {str(e)[:100]}")
         return f"{n} repositories checked"
 
     def inspect(self, ref, data):
+        provider = data.get("provider") or "github"
+        if provider == "gist":
+            self._inspect_gist(ref, data)
+        elif provider == "gitlab":
+            self._inspect_gitlab(ref, data)
+        else:
+            self._inspect_github(ref, data)
+
+    def _inspect_github(self, ref, data):
         full = data["fullName"]
         body, changed = self.gh.get(f"https://api.github.com/repos/{full}")
         m = json.loads(body)
@@ -442,6 +581,66 @@ class Engine:
         if not serves_users(status):
             self.set_sources_enabled(ref.id, False)
 
+    def _inspect_gist(self, ref, data):
+        gid = data.get("gistId") or ref.id.replace("gist__", "", 1)
+        body, _ = self.gh.get(f"https://api.github.com/gists/{gid}")
+        g = json.loads(body)
+        updated = _dt(g.get("updated_at"))
+        created = _dt(g.get("created_at"))
+        act = activity_score(updated or created, None, 0, 0, False, False)
+        files = g.get("files") or {}
+        playlists = sorted(
+            [info["raw_url"] for fname, info in files.items()
+             if isinstance(info, dict)
+             and re.search(r"\.m3u8?$", fname, re.I)
+             and (info.get("size") or 0) < 20_000_000
+             and info.get("raw_url")],
+            key=len)[:25]
+        old = data.get("status") or "review"
+        status = next_status(old, False, bool(data.get("approved")), act, int(data.get("failCount") or 0))
+        ref.set({
+            "url": g.get("html_url") or data.get("url"), "branch": "main", "archived": False,
+            "pushedAt": updated, "updatedAt": updated,
+            "activity": act, "playlists": playlists, "status": status, "checkedAt": self.SERVER,
+        }, merge=True)
+        if status != old:
+            self.event(ref, old, status, "gist activity check")
+        if not serves_users(status):
+            self.set_sources_enabled(ref.id, False)
+
+    def _inspect_gitlab(self, ref, data):
+        pid = data.get("gitlabId") or ref.id.replace("gitlab__", "", 1)
+        body, changed = self.gh.plain_get(f"https://gitlab.com/api/v4/projects/{pid}")
+        m = json.loads(body)
+        pushed = _dt(m.get("last_activity_at"))
+        archived = bool(m.get("archived"))
+        branch = m.get("default_branch") or "main"
+        act = activity_score(pushed, None, m.get("star_count") or 0, m.get("forks_count") or 0, False, archived)
+        playlists = data.get("playlists") or []
+        if changed or not playlists:
+            try:
+                tree_url = f"https://gitlab.com/api/v4/projects/{pid}/repository/tree?ref={quote(branch, safe='')}&recursive=1&per_page=100"
+                tree = self.gh.plain_json(tree_url)
+                if isinstance(tree, list):
+                    playlists = sorted(
+                        [t["path"] for t in tree
+                         if t.get("type") == "blob" and re.search(r"\.m3u8?$", t.get("path", ""), re.I)],
+                        key=len)[:25]
+            except Exception:
+                pass
+        old = data.get("status") or "review"
+        status = next_status(old, archived, bool(data.get("approved")), act, int(data.get("failCount") or 0))
+        ref.set({
+            "url": m.get("web_url") or data.get("url"), "branch": branch, "archived": archived,
+            "stars": m.get("star_count"), "forks": m.get("forks_count"),
+            "pushedAt": pushed, "updatedAt": pushed,
+            "activity": act, "playlists": playlists, "status": status, "checkedAt": self.SERVER,
+        }, merge=True)
+        if status != old:
+            self.event(ref, old, status, "gitlab activity check")
+        if not serves_users(status):
+            self.set_sources_enabled(ref.id, False)
+
     # ---------------------------------------------------- 3. playlists + validation
     def sync_all(self, sample, only_quarantined):
         q = (self.db.collection("gh_repos").where("status", "==", "quarantined") if only_quarantined
@@ -455,15 +654,31 @@ class Engine:
             self.sync_repo(d.reference, data, sample)
         return f"{len(docs)} repositories synced"
 
+    def _raw_playlist_url(self, ref, data, path: str) -> str:
+        provider = data.get("provider") or "github"
+        if provider == "gist" or path.startswith("http"):
+            return path
+        if provider == "gitlab":
+            pid = data.get("gitlabId") or ref.id.replace("gitlab__", "", 1)
+            branch = data.get("branch") or "main"
+            return f"https://gitlab.com/api/v4/projects/{pid}/repository/files/{quote(path, safe='')}/raw?ref={quote(branch, safe='')}"
+        full = data["fullName"]
+        branch = data.get("branch") or "main"
+        return f"https://raw.githubusercontent.com/{full}/{branch}/{'/'.join(quote(p, safe="!*'()") for p in path.split('/'))}"
+
     def sync_repo(self, ref, data, sample):
-        full, branch = data["fullName"], data.get("branch") or "main"
+        provider = data.get("provider") or "github"
+        full = data["fullName"]
         paths = (data.get("playlists") or [])[:10]
         entries = logo = tvg = paid = fetched = failed = dupes = 0
         keys, candidates, usable = set(), [], {}
         for path in paths:
-            raw = f"https://raw.githubusercontent.com/{full}/{branch}/{'/'.join(quote(p, safe="!*'()") for p in path.split('/'))}"
+            raw = self._raw_playlist_url(ref, data, path)
             try:
-                body, _ = self.gh.get(raw)
+                if provider == "gitlab":
+                    body, _ = self.gh.plain_get(raw)
+                else:
+                    body, _ = self.gh.get(raw)
                 if not body.lstrip().startswith("#EXTM3U"):
                     failed += 1
                     continue
@@ -498,7 +713,7 @@ class Engine:
         fail_count = int(data.get("failCount") or 0) + 1 if broken else 0
         approved = bool(data.get("approved"))
         if not data.get("reviewedByAdmin"):
-            approved = bool(usable)  # auto-approve all usable repos
+            approved = bool(usable)  # auto-approve all usable repos (paid filter disabled)
         old = data.get("status") or "review"
         status = next_status(old, bool(data.get("archived")), approved, int(data.get("activity") or 0), fail_count)
         ref.set({
@@ -510,17 +725,22 @@ class Engine:
             reason = (f"failed {fail_count} syncs in a row" if status == "quarantined"
                       else "recovered" if old == "quarantined" else "playlist sync")
             self.event(ref, old, status, reason)
-        self.publish_sources(ref.id, full, usable, serves_users(status))
+        self.publish_sources(ref.id, full, usable, serves_users(status), provider)
 
-    def publish_sources(self, repo_id, full, usable, enabled):
+    def publish_sources(self, repo_id, full, usable, enabled, provider="github"):
         keep = set()
+        label = {"gist": "Gist", "gitlab": "GitLab"}.get(provider, "GitHub")
         for url, free in usable.items():
             sid = f"gh_{fnv1a(url)}"
             keep.add(sid)
-            fname = requests.utils.unquote(url.rsplit("/", 1)[-1])
+            if "/repository/files/" in url and "/raw" in url:
+                encoded_path = url.split("/repository/files/", 1)[1].split("/raw", 1)[0]
+                fname = requests.utils.unquote(encoded_path).rsplit("/", 1)[-1]
+            else:
+                fname = requests.utils.unquote(url.split("?", 1)[0].rsplit("/", 1)[-1])
             self.db.collection("sources").document(sid).set({
-                "name": f"GitHub · {full} · {fname}", "type": "m3uUrl", "url": url, "enabled": enabled,
-                "origin": "github", "repo": repo_id, "freeChannels": free, "createdAt": self.SERVER,
+                "name": f"{label} · {full} · {fname}", "type": "m3uUrl", "url": url, "enabled": enabled,
+                "origin": provider, "repo": repo_id, "freeChannels": free, "createdAt": self.SERVER,
             }, merge=True)
         for d in self.db.collection("sources").where("repo", "==", repo_id).get():
             if d.id not in keep:
