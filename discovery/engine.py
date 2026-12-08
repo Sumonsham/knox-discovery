@@ -4,8 +4,7 @@ Same rules as the app's lib/services/github_discovery/discovery_engine.dart:
   * discovers repositories by search (no fixed list), records metadata;
   * Activity score + Quality score;
   * statuses: active / watchlist / review / quarantined / archived / blocked;
-  * repos without paid-TV channels are auto-approved, the rest wait in review;
-  * paid-TV channels are ALWAYS filtered (also on every user's phone);
+  * repos with usable playlists are auto-approved;
   * ETag caching, rate-limit handling, retries with exponential back-off;
   * real validation: manifest -> media playlist -> newest segment bytes;
   * every status change is written to gh_repos/{id}/events (history is kept);
@@ -499,7 +498,7 @@ class Engine:
         fail_count = int(data.get("failCount") or 0) + 1 if broken else 0
         approved = bool(data.get("approved"))
         if not data.get("reviewedByAdmin"):
-            approved = paid == 0 and bool(usable)  # auto-approve only clean repos
+            approved = bool(usable)  # auto-approve all usable repos
         old = data.get("status") or "review"
         status = next_status(old, bool(data.get("archived")), approved, int(data.get("activity") or 0), fail_count)
         ref.set({
