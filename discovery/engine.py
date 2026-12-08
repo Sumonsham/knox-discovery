@@ -387,7 +387,7 @@ class Engine:
             if added >= 60:
                 break
             time.sleep(2)  # search API: 30 requests/minute with a token
-        for d in self.db.collection("gh_repos").where("activity", "==", None).limit(60).stream():
+        for d in self.db.collection("gh_repos").where("activity", "==", None).limit(60).get():
             self.inspect(d.reference, d.to_dict())
             fresh = d.reference.get()
             self.sync_repo(fresh.reference, fresh.to_dict(), sample)
@@ -396,7 +396,7 @@ class Engine:
     # ---------------------------------------------------- 2. activity
     def activity(self):
         n = 0
-        for d in self.db.collection("gh_repos").where("status", "in", ["active", "watchlist", "review", "quarantined"]).stream():
+        for d in self.db.collection("gh_repos").where("status", "in", ["active", "watchlist", "review", "quarantined"]).get():
             self.inspect(d.reference, d.to_dict())
             n += 1
         return f"{n} repositories checked"
@@ -445,7 +445,7 @@ class Engine:
     def sync_all(self, sample, only_quarantined):
         q = (self.db.collection("gh_repos").where("status", "==", "quarantined") if only_quarantined
              else self.db.collection("gh_repos").where("status", "in", ["active", "watchlist", "review"]))
-        docs = sorted(q.stream(), key=lambda d: -(d.to_dict().get("activity") or 0))  # active first
+        docs = sorted(q.get(), key=lambda d: -(d.to_dict().get("activity") or 0))  # active first
         for d in docs:
             data = d.to_dict()
             if data.get("playlists") is None:
@@ -522,12 +522,12 @@ class Engine:
                 "name": f"GitHub · {full} · {fname}", "type": "m3uUrl", "url": url, "enabled": enabled,
                 "origin": "github", "repo": repo_id, "freeChannels": free, "createdAt": self.SERVER,
             }, merge=True)
-        for d in self.db.collection("sources").where("repo", "==", repo_id).stream():
+        for d in self.db.collection("sources").where("repo", "==", repo_id).get():
             if d.id not in keep:
                 d.reference.update({"enabled": False})  # never delete history
 
     def set_sources_enabled(self, repo_id, on):
-        for d in self.db.collection("sources").where("repo", "==", repo_id).stream():
+        for d in self.db.collection("sources").where("repo", "==", repo_id).get():
             d.reference.update({"enabled": on})
 
 

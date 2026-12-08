@@ -235,7 +235,7 @@ class DramaEngine:
         """Hide dramas not found for 30 days (kept for history, never deleted)."""
         cutoff = now() - timedelta(days=30)
         n = 0
-        for d in self.db.collection("dramas").where("status", "==", "active").stream():
+        for d in self.db.collection("dramas").where("status", "==", "active").get():
             last = (d.to_dict() or {}).get("lastSeen")
             if d.id not in seen_now and last is not None and last < cutoff:
                 d.reference.update({"status": "stale"})
