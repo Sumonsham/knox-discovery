@@ -29,6 +29,7 @@ def main():
     engine = Engine(db, gh)
     cfg = engine.config()
     sample = min(max(int(cfg.get("sample", 3)), 1), 3)
+    print("[startup] auto-approval disabled; admin rights verification required", flush=True)
     print(f"[startup] stream validation sample per repository: {sample}", flush=True)
 
     job = (os.environ.get("JOB") or "due").strip()

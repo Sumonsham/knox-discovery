@@ -4,8 +4,8 @@ Same rules as the app's lib/services/github_discovery/discovery_engine.dart:
   * discovers repositories by search (no fixed list), records metadata;
   * Activity score + Quality score;
   * statuses: active / watchlist / review / quarantined / archived / blocked;
-  * repos without paid-TV channels are auto-approved, the rest wait in review;
-  * paid-TV channels are ALWAYS filtered (also on every user's phone);
+  * every discovered repository starts in review; no automatic licensing assumptions;
+  * sources are enabled only after explicit admin review and rights verification;
   * ETag caching, rate-limit handling, retries with exponential back-off;
   * real validation: manifest -> media playlist -> newest segment bytes;
   * every status change is written to gh_repos/{id}/events (history is kept);
@@ -25,7 +25,6 @@ from urllib.parse import quote, urljoin
 
 import requests
 
-from paid_filter import is_paid_channel
 
 QUERIES = [
     "iptv m3u",
@@ -47,6 +46,8 @@ MAX_ACTIVITY_REPOS_PER_RUN = 15
 MAX_PLAYLIST_REPOS_PER_RUN = 15
 MAX_PLAYLIST_FILES_PER_REPO = 5
 MAX_STREAM_TESTS_PER_REPO = 3
+MAX_PLAYLIST_CHARS = 2_000_000
+MAX_ENTRIES_PER_REPO = 5_000
 
 
 def now() -> datetime:
@@ -82,11 +83,11 @@ def activity_score(pushed_at, release_at=None, stars=0, forks=0, has_license=Fal
     return max(0, min(100, s))
 
 
-def quality_score(entries, with_logo, with_tvg, paid_hits, dupes, tested, working) -> int:
+def quality_score(entries, with_logo, with_tvg, dupes, tested, working) -> int:
     if entries == 0:
         return 0
-    live = 0.5 if tested == 0 else working / tested
-    s = 55 * live + 15 * (with_logo / entries) + 15 * (with_tvg / entries) + 15 * (1 - dupes / entries) - 40 * (paid_hits / entries)
+    live = 0.0 if tested == 0 else working / tested
+    s = 55 * live + 15 * (with_logo / entries) + 15 * (with_tvg / entries) + 15 * (1 - dupes / entries)
     return max(0, min(100, round(s)))
 
 
@@ -323,7 +324,9 @@ def check_stream(url: str, referrer=None, ua=None) -> str:
 class Engine:
     def __init__(self, db, gh: GitHub, log=print):
         from firebase_admin import firestore as fs
+        from google.cloud.firestore_v1.base_query import FieldFilter
 
+        self.FieldFilter = FieldFilter
         self.db = db
         self.gh = gh
         self.log = log
@@ -400,7 +403,8 @@ class Engine:
                 break
             time.sleep(2)  # GitHub Search API rate pacing
 
-        pending = list(self.db.collection("gh_repos").where("activity", "==", None)
+        pending = list(self.db.collection("gh_repos")
+                       .where(filter=self.FieldFilter("activity", "==", None))
                        .limit(MAX_DISCOVERY_REPOS_PER_RUN).get())
         total = len(pending)
         self.log(f"[discovery] inspecting {total} pending repositories")
@@ -408,10 +412,13 @@ class Engine:
             data = d.to_dict()
             name = data.get("fullName", d.id)
             self.log(f"[discovery] repository {index}/{total}: {name}")
-            self.inspect(d.reference, data)
-            fresh = d.reference.get()
-            self.sync_repo(fresh.reference, fresh.to_dict(), sample)
-            self.log(f"[discovery] completed {index}/{total}: {name}")
+            try:
+                self.inspect(d.reference, data)
+                fresh = d.reference.get()
+                self.sync_repo(fresh.reference, fresh.to_dict() or {}, sample)
+                self.log(f"[discovery] completed {index}/{total}: {name}")
+            except Exception as e:
+                self.log(f"[discovery] repository skipped: {name}: {str(e)[:180]}")
         return f"{added} new repositories; {total} pending repositories processed"
 
     def _rotated_batch(self, query, cursor_key, limit):
@@ -440,7 +447,7 @@ class Engine:
     # ---------------------------------------------------- 2. activity
     def activity(self):
         query = self.db.collection("gh_repos").where(
-            "status", "in", ["active", "watchlist", "review", "quarantined"]
+            filter=self.FieldFilter("status", "in", ["active", "watchlist", "review", "quarantined"])
         )
         docs = self._rotated_batch(query, "activityCursor", MAX_ACTIVITY_REPOS_PER_RUN)
         total = len(docs)
@@ -448,8 +455,12 @@ class Engine:
         for index, d in enumerate(docs, 1):
             name = (d.to_dict() or {}).get("fullName", d.id)
             self.log(f"[activity] repository {index}/{total}: {name}")
-            self.inspect(d.reference, d.to_dict())
-            self._save_cursor("activityCursor", d.id)
+            try:
+                self.inspect(d.reference, d.to_dict() or {})
+            except Exception as e:
+                self.log(f"[activity] skipped {name}: {str(e)[:180]}")
+            finally:
+                self._save_cursor("activityCursor", d.id)
         return f"{total} repositories checked; batch cursor saved for next run"
 
     def inspect(self, ref, data):
@@ -480,7 +491,9 @@ class Engine:
             except Exception:
                 pass
         old = data.get("status") or "review"
-        status = next_status(old, archived, bool(data.get("approved")), act, int(data.get("failCount") or 0))
+        admin_approved = (bool(data.get("approved")) and bool(data.get("reviewedByAdmin"))
+                          and bool(data.get("sourceRightsVerified")))
+        status = next_status(old, archived, admin_approved, act, int(data.get("failCount") or 0))
         ref.set({
             "url": m.get("html_url") or data.get("url"), "branch": branch, "license": license_, "archived": archived,
             "stars": m.get("stargazers_count"), "forks": m.get("forks_count"),
@@ -494,8 +507,8 @@ class Engine:
 
     # ---------------------------------------------------- 3. playlists + validation
     def sync_all(self, sample, only_quarantined):
-        q = (self.db.collection("gh_repos").where("status", "==", "quarantined") if only_quarantined
-             else self.db.collection("gh_repos").where("status", "in", ["active", "watchlist", "review"]))
+        q = (self.db.collection("gh_repos").where(filter=self.FieldFilter("status", "==", "quarantined")) if only_quarantined
+             else self.db.collection("gh_repos").where(filter=self.FieldFilter("status", "in", ["active", "watchlist", "review"])))
         cursor_key = "recheckCursor" if only_quarantined else "playlistsCursor"
         docs = self._rotated_batch(q, cursor_key, MAX_PLAYLIST_REPOS_PER_RUN)
         docs = sorted(docs, key=lambda d: -(d.to_dict().get("activity") or 0))  # active first
@@ -507,72 +520,98 @@ class Engine:
             if data.get("playlists") is None:
                 self.inspect(d.reference, data)
                 data = d.reference.get().to_dict()
-            self.sync_repo(d.reference, data, sample)
-            self._save_cursor(cursor_key, d.id)
+            try:
+                self.sync_repo(d.reference, data, sample)
+            except Exception as e:
+                self.log(f"[playlists] skipped {name}: {str(e)[:180]}")
+            finally:
+                self._save_cursor(cursor_key, d.id)
         return f"{total} repositories synced; batch cursor saved for next run"
 
     def sync_repo(self, ref, data, sample):
         full, branch = data["fullName"], data.get("branch") or "main"
         self.log(f"[playlist-sync] {full}: starting")
         paths = (data.get("playlists") or [])[:MAX_PLAYLIST_FILES_PER_REPO]
-        entries = logo = tvg = paid = fetched = failed = dupes = 0
+        entries = logo = tvg = fetched = failed = dupes = 0
         keys, candidates, usable = set(), [], {}
         for path_index, path in enumerate(paths, 1):
+            if entries >= MAX_ENTRIES_PER_REPO:
+                self.log(f"[playlist-sync] {full}: entry safety cap reached ({MAX_ENTRIES_PER_REPO})")
+                break
             self.log(f"[playlist-sync] {full}: playlist {path_index}/{len(paths)}: {path}")
             raw = f"https://raw.githubusercontent.com/{full}/{branch}/{'/'.join(quote(p, safe="!*'()") for p in path.split('/'))}"
             try:
                 body, _ = self.gh.get(raw)
-                if not body.lstrip().startswith("#EXTM3U"):
+                if len(body) > MAX_PLAYLIST_CHARS or not body.lstrip().startswith("#EXTM3U"):
                     failed += 1
+                    self.log(f"[playlist-sync] {full}: rejected oversized or invalid playlist: {path}")
                     continue
                 fetched += 1
                 _, items = parse_m3u(body)
-                free = 0
+                added_from_file = 0
                 for e in items:
+                    if entries >= MAX_ENTRIES_PER_REPO:
+                        break
                     entries += 1
                     logo += 1 if e["attrs"].get("tvg-logo") else 0
                     tvg += 1 if e["attrs"].get("tvg-id") else 0
-                    if is_paid_channel(e["name"], e.get("group") or ""):
-                        paid += 1
-                        continue
-                    free += 1
                     k = dup_key(e["name"], e["attrs"].get("tvg-country", ""))
                     if k in keys:
                         dupes += 1
                     keys.add(k)
                     if e["url"].startswith("http"):
                         candidates.append(e)
-                if free:
-                    usable[raw] = free
-            except Exception:
+                        added_from_file += 1
+                if added_from_file:
+                    usable[raw] = added_from_file
+            except Exception as e:
                 failed += 1
-        random.shuffle(candidates)
+                self.log(f"[playlist-sync] {full}: playlist failed {path}: {str(e)[:140]}")
+
+        # Deterministic sampling makes repeated validation easier to compare.
+        random.Random(full).shuffle(candidates)
         tested = working = 0
         test_candidates = candidates[:min(max(int(sample), 1), MAX_STREAM_TESTS_PER_REPO)]
         for test_index, e in enumerate(test_candidates, 1):
             self.log(f"[stream-check] {full}: test {test_index}/{len(test_candidates)}: {e['name']}")
-            s = check_stream(e["url"], e.get("referrer"), e.get("ua"))
+            result = check_stream(e["url"], e.get("referrer"), e.get("ua"))
             tested += 1
-            working += 1 if s in ("working", "degraded") else 0
-        quality = quality_score(entries, logo, tvg, paid, dupes, tested, working)
+            working += 1 if result in ("working", "degraded") else 0
+
+        quality = quality_score(entries, logo, tvg, dupes, tested, working)
         broken = bool(paths) and (fetched == 0 or (tested > 0 and working == 0))
         fail_count = int(data.get("failCount") or 0) + 1 if broken else 0
-        approved = bool(data.get("approved"))
-        if not data.get("reviewedByAdmin"):
-            approved = paid == 0 and bool(usable)  # auto-approve only clean repos
+
+        # No automatic approval. Admin must explicitly confirm both approval and
+        # rights to redistribute/use the source. A stream test is not a license.
+        reviewed = bool(data.get("reviewedByAdmin"))
+        rights_verified = bool(data.get("sourceRightsVerified"))
+        approved = bool(data.get("approved")) and reviewed and rights_verified
+        if tested == 0 or working == 0:
+            approved = False
+
         old = data.get("status") or "review"
         status = next_status(old, bool(data.get("archived")), approved, int(data.get("activity") or 0), fail_count)
+        if tested > 0 and working == 0 and status not in ("quarantined", "archived", "blocked"):
+            status = "review"
+
         ref.set({
-            "approved": approved, "quality": quality, "entries": entries, "paidHits": paid, "duplicates": dupes,
+            "approved": approved, "quality": quality, "entries": entries, "duplicates": dupes,
             "tested": tested, "working": working, "playlistsFetched": fetched, "playlistsFailed": failed,
             "failCount": fail_count, "status": status, "lastSync": self.SERVER,
+            "reviewRequired": not approved,
         }, merge=True)
         if status != old:
             reason = (f"failed {fail_count} syncs in a row" if status == "quarantined"
-                      else "recovered" if old == "quarantined" else "playlist sync")
+                      else "admin approval/rights review required" if status == "review"
+                      else "playlist sync")
             self.event(ref, old, status, reason)
-        self.publish_sources(ref.id, full, usable, serves_users(status))
-        self.log(f"[playlist-sync] {full}: entries={entries}, paid_filtered={paid}, tested={tested}, working={working}, sources={len(usable)}, status={status}")
+
+        # Candidate source records are retained disabled until explicit admin
+        # approval + rights verification + successful stream validation.
+        can_enable = approved and tested > 0 and working > 0 and serves_users(status)
+        self.publish_sources(ref.id, full, usable, can_enable)
+        self.log(f"[playlist-sync] {full}: entries={entries}, tested={tested}, working={working}, sources={len(usable)}, status={status}, enabled={can_enable}")
 
     def publish_sources(self, repo_id, full, usable, enabled):
         keep = set()
@@ -584,12 +623,12 @@ class Engine:
                 "name": f"GitHub · {full} · {fname}", "type": "m3uUrl", "url": url, "enabled": enabled,
                 "origin": "github", "repo": repo_id, "freeChannels": free, "createdAt": self.SERVER,
             }, merge=True)
-        for d in self.db.collection("sources").where("repo", "==", repo_id).get():
+        for d in self.db.collection("sources").where(filter=self.FieldFilter("repo", "==", repo_id)).get():
             if d.id not in keep:
                 d.reference.update({"enabled": False})  # never delete history
 
     def set_sources_enabled(self, repo_id, on):
-        for d in self.db.collection("sources").where("repo", "==", repo_id).get():
+        for d in self.db.collection("sources").where(filter=self.FieldFilter("repo", "==", repo_id)).get():
             d.reference.update({"enabled": on})
 
 
