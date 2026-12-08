@@ -157,7 +157,9 @@ def parse_m3u(text: str):
             continue
         if line.startswith("#"):
             continue
-        if attrs is not None and re.match(r"^(https?|rtmp|rtsp)://[^/\s]+", line):
+        geo = re.compile(r"geo[\s_-]*block", re.I)
+        if attrs is not None and re.match(r"^(https?|rtmp|rtsp)://[^/\s]+", line) and not (
+                geo.search(name or "") or geo.search(attrs.get("tvg-name", "")) or geo.search(attrs.get("group-title", ""))):
             out.append({
                 "name": name or attrs.get("tvg-name", "Unknown"),
                 "attrs": attrs,
@@ -475,7 +477,6 @@ class Engine:
                     tvg += 1 if e["attrs"].get("tvg-id") else 0
                     if is_paid_channel(e["name"], e.get("group") or ""):
                         paid += 1
-                        continue
                     free += 1
                     k = dup_key(e["name"], e["attrs"].get("tvg-country", ""))
                     if k in keys:
