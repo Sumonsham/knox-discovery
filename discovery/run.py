@@ -15,6 +15,8 @@ from firebase_admin import credentials, firestore
 sys.path.insert(0, os.path.dirname(__file__))
 from engine import Engine, GitHub  # noqa: E402
 from dramas import DramaEngine, YouTube  # noqa: E402
+from health import run_health  # noqa: E402
+from engine import now  # noqa: E402
 
 
 def main():
@@ -38,6 +40,8 @@ def main():
         todo = jobs
     elif job in jobs:
         todo = [job]
+    elif job in ("health", "dramas"):
+        todo = []  # only that job
     else:
         todo = [j for j in jobs if engine.due(cfg, j)]
 
@@ -51,6 +55,19 @@ def main():
         engine.run(j, sample)
         elapsed = time.monotonic() - started_at
         print(f"[runner] finished job {j} in {elapsed:.1f}s", flush=True)
+
+    # Dead-channel report from all phones / TVs: hide for everyone or show
+    # again, and once a day search GitHub for new links (cheap: every run).
+    if job in ("due", "all", "health"):
+        from datetime import datetime, timezone
+        started = datetime.now(timezone.utc)
+        print("[health] adding up the phones' dead-channel reports", flush=True)
+        try:
+            summary, ok = run_health(engine, sample, now), True
+        except Exception as e:  # logged, never crashes the run
+            summary, ok = str(e)[:200], False
+        engine.history("health", started, ok, summary)
+        print(f"[health] {summary}", flush=True)
 
     # Short dramas (needs the YOUTUBE_API_KEY secret).
     yt_key = os.environ.get("YOUTUBE_API_KEY", "").strip()

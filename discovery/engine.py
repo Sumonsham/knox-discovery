@@ -377,11 +377,12 @@ class Engine:
             self.log(f"[{job}] FAILED: {msg}")
 
     # ---------------------------------------------------- 1. discovery
-    def discover(self, sample):
+    def discover(self, sample, queries=None):
         seen, added = set(), 0
+        queries = queries or QUERIES
         self.log(f"[discovery] starting; max new repositories this run: {MAX_DISCOVERY_REPOS_PER_RUN}")
-        for q_index, q in enumerate(QUERIES, 1):
-            self.log(f"[discovery] GitHub search {q_index}/{len(QUERIES)}: {q}")
+        for q_index, q in enumerate(queries, 1):
+            self.log(f"[discovery] GitHub search {q_index}/{len(queries)}: {q}")
             url = f"https://api.github.com/search/repositories?q={quote(q)}&sort=updated&order=desc&per_page=30"
             for r in self.gh.json(url).get("items", []):
                 full = r.get("full_name")
