@@ -42,7 +42,7 @@ def main():
         todo = jobs
     elif job in jobs:
         todo = [job]
-    elif job in ("health", "dramas", "movies"):
+    elif job in ("health", "dramas", "movies", "logos"):
         todo = []  # only that job
     else:
         todo = [j for j in jobs if engine.due(cfg, j)]
@@ -70,6 +70,19 @@ def main():
             summary, ok = str(e)[:200], False
         engine.history("health", started, ok, summary)
         print(f"[health] {summary}", flush=True)
+
+    # Real channel logos, once a week (iptv-org open logo database).
+    if job in ("due", "all", "logos"):
+        import logos
+        if job != "due" or logos.due(db):
+            from datetime import datetime, timezone
+            started = datetime.now(timezone.utc)
+            try:
+                summary, ok = logos.run(db, firestore.SERVER_TIMESTAMP), True
+            except Exception as e:  # logged, never crashes the run
+                summary, ok = str(e)[:200], False
+            engine.history("logos", started, ok, summary)
+            print(f"[logos] {summary}", flush=True)
 
     # Short dramas (needs the YOUTUBE_API_KEY secret).
     yt_key = os.environ.get("YOUTUBE_API_KEY", "").strip()

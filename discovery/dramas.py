@@ -35,6 +35,13 @@ DEFAULT_QUERIES = {
     "Bengali Mini Series": ("bangla mini web series episode", "Bengali", "IN"),
     "Hindi Dubbed Mini Drama": ("chinese mini drama hindi dubbed episode", "Hindi", "IN"),
     "Bengali Web Series": ("bengali web series all episodes", "Bengali", "IN"),
+    # every kind of story
+    "Hindi Romantic Drama": ("hindi romantic short drama episode", "Hindi", "IN"),
+    "Hindi Thriller Series": ("hindi thriller web series episode", "Hindi", "IN"),
+    "Hindi Horror Series": ("hindi horror web series episode", "Hindi", "IN"),
+    "Hindi Comedy Series": ("hindi comedy web series episode", "Hindi", "IN"),
+    "Bengali Thriller Series": ("bengali thriller web series episode", "Bengali", "IN"),
+    "Bengali Romantic Drama": ("bangla romantic natok episode", "Bengali", "IN"),
 }
 
 # Trending: the most watched new series of the last 60 days (search by views).
@@ -53,7 +60,7 @@ GENRE_WORDS = {
     "Historical": ["historical", "kingdom", "palace", "emperor", "princess", "dynasty", "rajkumari", "রাজকন্যা", "राजकुमारी"],
 }
 
-EP_RE = re.compile(r"(?:ep(?:isode)?|পর্ব|एपिसोड|भाग|第)\s*[-.:#]?\s*(\d{1,4})", re.I)
+EP_RE = re.compile(r"(?:ep(?:isode)?|epi|part|pt|পর্ব|পার্ট|এপিসোড|एपिसोड|भाग|पार्ट|第)\s*[-.:#]?\s*(\d{1,4})", re.I)
 
 
 def now():
@@ -81,6 +88,67 @@ def genres_of(text: str) -> list[str]:
 def episode_number(title: str, fallback: int) -> int:
     m = EP_RE.search(title)
     return int(m.group(1)) if m else fallback
+
+
+_WORD = re.compile(r"[a-z\u0980-\u09ff\u0900-\u097f]{3,}")
+_COMMON = {"episode", "full", "part", "new", "latest", "drama", "short", "series", "web", "hindi", "bangla", "bengali",
+           "the", "and", "with", "official", "video", "mini", "story", "natok", "এপিসোড", "পর্ব", "नाटक", "एपिसोड"}
+
+
+def _words(title: str) -> set[str]:
+    t = EP_RE.sub(" ", title.lower())
+    return {w for w in _WORD.findall(t) if w not in _COMMON}
+
+
+def one_series(episodes: list[dict], playlist_title: str) -> list[dict] | None:
+    """Keeps only the episodes of ONE story, numbered in order.
+
+    * The series name: words that appear in most episode titles (or the
+      playlist title). Videos without them are other videos → dropped.
+    * Episode numbers must come from the titles ("Ep 12", "পর্ব ১২", "भाग 12");
+      duplicates are dropped, and the numbers must run without big gaps.
+    Returns None when the playlist is a mix or has no clear order."""
+    if len(episodes) < 3:
+        return None
+    counts: dict[str, int] = {}
+    for e in episodes:
+        for w in _words(e["t"]):
+            counts[w] = counts.get(w, 0) + 1
+    series = {w for w, c in counts.items() if c >= max(3, len(episodes) * .6)}
+    series |= _words(playlist_title) & set(counts)
+    if not series:
+        return None
+    kept = [e for e in episodes if _words(e["t"]) & series]
+    if len(kept) < 3 or len(kept) < len(episodes) * .7:
+        return None  # many unrelated videos: a mixed playlist
+    # Episode numbers from the titles (Bangla / Hindi digits too).
+    digits = str.maketrans("০১২৩৪৫৬৭৮৯०१२३४५६७८९", "01234567890123456789")
+    numbered, seen = [], set()
+    for e in kept:
+        m = EP_RE.search(e["t"].translate(digits))
+        if not m:
+            continue
+        n = int(m.group(1))
+        if n in seen or n == 0:
+            continue  # a re-upload of the same episode
+        seen.add(n)
+        e["n"] = n
+        numbered.append(e)
+    if len(numbered) < 3 or len(numbered) < len(kept) * .6:
+        return None  # no clear order
+    numbered.sort(key=lambda e: e["n"])
+    first, last = numbered[0]["n"], numbered[-1]["n"]
+    if first > 3:
+        return None  # the start of the story is missing
+    # Keep the run from episode 1 up to the first big gap.
+    run = [numbered[0]]
+    for e in numbered[1:]:
+        if e["n"] - run[-1]["n"] > 3:
+            break
+        run.append(e)
+    if len(run) < 3:
+        return None
+    return run
 
 
 def iso_minutes(iso: str) -> float:
@@ -205,14 +273,13 @@ class DramaEngine:
                     "v": v["id"], "t": v["snippet"]["title"][:140], "th": best_thumb(v["snippet"].get("thumbnails", {})),
                     "d": round(mins * 60), "views": vv, "at": v["snippet"].get("publishedAt"),
                 })
-        if len(episodes) < 3:
-            return "skip"  # not a series
-        # numbering: from titles when present, else playlist order
-        for idx, e in enumerate(episodes, 1):
-            e["n"] = episode_number(e["t"], idx)
-        episodes.sort(key=lambda e: e["n"])
-        for idx, e in enumerate(episodes, 1):  # keep numbering continuous
-            e["n"] = idx
+        episodes = one_series(episodes, sn.get("title", ""))
+        if episodes is None:
+            # Mixed playlist (unrelated videos) or no clear episode order:
+            # never shown, so a drama always plays as one story, in order.
+            if old.exists and old_d.get("status") == "active":
+                ref.update({"status": "mixed", "updatedAt": self.SERVER})
+            return "skip"
         text = f"{sn.get('title', '')} {sn.get('description', '')} " + " ".join(e["t"] for e in episodes[:5])
         lang = detect_language(text, lang_hint)
         cats = sorted({label} | ({"Indian Short Drama"} if lang in ("Hindi", "Bengali") else set())
@@ -232,7 +299,7 @@ class DramaEngine:
             "year": (published or newest)[:4], "episodeCount": len(episodes), "episodes": episodes,
             "views": views, "newestEpisodeAt": newest,
             "trending": round(views / max(1, (now() - _dt(newest)).days + 1)) if newest else 0,
-            "status": "active", "lastSeen": self.SERVER, "updatedAt": self.SERVER,
+            "status": "active", "ordered": True, "lastSeen": self.SERVER, "updatedAt": self.SERVER,
         }
         if not old.exists:
             doc["firstSeen"] = self.SERVER
