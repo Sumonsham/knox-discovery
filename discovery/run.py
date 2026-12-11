@@ -104,6 +104,16 @@ def main():
                 summary, ok = str(e)[:200], False
             engine.history("movies", started, ok, summary)
             print(f"[movies] {summary}", flush=True)
+        # Once a day: channels that upload Indian full movies, for the admin to add.
+        if job != "due" or me.due(24, "movie_suggest"):
+            from datetime import datetime, timezone
+            started = datetime.now(timezone.utc)
+            try:
+                summary, ok = me.suggest(), True
+            except Exception as e:
+                summary, ok = str(e)[:200], False
+            engine.history("movie_suggest", started, ok, summary)
+            print(f"[movies] suggestions: {summary}", flush=True)
     elif job == "movies":
         print("YOUTUBE_API_KEY secret is missing — see README.md")
     gh.save()

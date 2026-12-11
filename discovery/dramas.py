@@ -33,8 +33,15 @@ DEFAULT_QUERIES = {
     "Indian Short Drama": ("indian short drama series episode", "Hindi", "IN"),
     "Bengali Short Drama": ("bengali short drama episode", "Bengali", "IN"),
     "Bengali Mini Series": ("bangla mini web series episode", "Bengali", "IN"),
-    "Chinese Mini Drama": ("chinese mini drama eng sub full episodes", "Chinese", "CN"),
-    "Korean Mini Drama": ("korean mini drama episode", "Korean", "KR"),
+    "Hindi Dubbed Mini Drama": ("chinese mini drama hindi dubbed episode", "Hindi", "IN"),
+    "Bengali Web Series": ("bengali web series all episodes", "Bengali", "IN"),
+}
+
+# Trending: the most watched new series of the last 60 days (search by views).
+TRENDING_QUERIES = {
+    "Trending Hindi Drama": ("hindi drama episode", "Hindi", "IN"),
+    "Trending Bengali Drama": ("bengali drama episode", "Bengali", "IN"),
+    "Trending Mini Drama": ("mini drama hindi episode", "Hindi", "IN"),
 }
 
 GENRE_WORDS = {
@@ -142,9 +149,12 @@ class DramaEngine:
     def run(self):
         queries, blocked, per_q, _ = self.config()
         seen_ids, new, updated = set(), 0, 0
-        for label, (terms, lang, country) in queries.items():
+        after = (now() - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        jobs = [(l, q, {"order": "relevance"}) for l, q in queries.items()]
+        jobs += [(l, q, {"order": "viewCount", "publishedAfter": after, "regionCode": "IN"}) for l, q in TRENDING_QUERIES.items()]
+        for label, (terms, lang, country), extra in jobs:
             res = self.yt.get("search", {"part": "snippet", "type": "playlist", "q": terms, "maxResults": per_q,
-                                         "order": "relevance"}, cost=100)
+                                         **extra}, cost=100)
             for it in res.get("items", []):
                 pid = it["id"].get("playlistId")
                 ch = it["snippet"].get("channelId")
