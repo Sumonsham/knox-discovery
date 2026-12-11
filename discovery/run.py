@@ -15,6 +15,7 @@ from firebase_admin import credentials, firestore
 sys.path.insert(0, os.path.dirname(__file__))
 from engine import Engine, GitHub  # noqa: E402
 from dramas import DramaEngine, YouTube  # noqa: E402
+from movies import MovieEngine  # noqa: E402
 from health import run_health  # noqa: E402
 from engine import now  # noqa: E402
 
@@ -31,7 +32,8 @@ def main():
     engine = Engine(db, gh)
     cfg = engine.config()
     sample = min(max(int(cfg.get("sample", 3)), 1), 3)
-    print("[startup] auto-approval disabled; admin rights verification required", flush=True)
+    auto = engine.config().get("autoApproveFree", True) is not False
+    print(f"[startup] auto-approval: {'ON for free-only playlists (paid ones wait for the admin)' if auto else 'OFF'}", flush=True)
     print(f"[startup] stream validation sample per repository: {sample}", flush=True)
 
     job = (os.environ.get("JOB") or "due").strip()
@@ -40,7 +42,7 @@ def main():
         todo = jobs
     elif job in jobs:
         todo = [job]
-    elif job in ("health", "dramas"):
+    elif job in ("health", "dramas", "movies"):
         todo = []  # only that job
     else:
         todo = [j for j in jobs if engine.due(cfg, j)]
@@ -86,6 +88,23 @@ def main():
             engine.history("dramas", started, ok, summary)
             print(f"[dramas] {summary}")
     elif job == "dramas":
+        print("YOUTUBE_API_KEY secret is missing — see README.md")
+
+    # Movies from the admin's official YouTube channels (key stays here,
+    # phones only read the finished list in yt_movies).
+    if yt_key and job in ("due", "all", "movies"):
+        me = MovieEngine(db, YouTube(yt_key))
+        if job != "due" or me.due(12):
+            from datetime import datetime, timezone
+            started = datetime.now(timezone.utc)
+            try:
+                print("[movies] fetching the official movie channels", flush=True)
+                summary, ok = me.run(), True
+            except Exception as e:  # logged, never crashes the run
+                summary, ok = str(e)[:200], False
+            engine.history("movies", started, ok, summary)
+            print(f"[movies] {summary}", flush=True)
+    elif job == "movies":
         print("YOUTUBE_API_KEY secret is missing — see README.md")
     gh.save()
     print(f"GitHub requests used: {gh.sent}", flush=True)

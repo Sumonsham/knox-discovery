@@ -25,6 +25,11 @@ from urllib.parse import quote, urljoin
 
 import requests
 
+try:
+    from auto_approve import auto_ok, looks_paid
+except ImportError:  # run as a package
+    from .auto_approve import auto_ok, looks_paid
+
 
 QUERIES = [
     "iptv m3u",
@@ -493,7 +498,8 @@ class Engine:
                 pass
         old = data.get("status") or "review"
         admin_approved = (bool(data.get("approved")) and bool(data.get("reviewedByAdmin"))
-                          and bool(data.get("sourceRightsVerified")))
+                          and bool(data.get("sourceRightsVerified"))) or (
+                              bool(data.get("approved")) and bool(data.get("autoApproved")))  # free-only auto approval
         status = next_status(old, archived, admin_approved, act, int(data.get("failCount") or 0))
         ref.set({
             "url": m.get("html_url") or data.get("url"), "branch": branch, "license": license_, "archived": archived,
@@ -533,7 +539,7 @@ class Engine:
         full, branch = data["fullName"], data.get("branch") or "main"
         self.log(f"[playlist-sync] {full}: starting")
         paths = (data.get("playlists") or [])[:MAX_PLAYLIST_FILES_PER_REPO]
-        entries = logo = tvg = fetched = failed = dupes = 0
+        entries = logo = tvg = fetched = failed = dupes = paid_hits = 0
         keys, candidates, usable = set(), [], {}
         for path_index, path in enumerate(paths, 1):
             if entries >= MAX_ENTRIES_PER_REPO:
@@ -554,6 +560,7 @@ class Engine:
                     if entries >= MAX_ENTRIES_PER_REPO:
                         break
                     entries += 1
+                    paid_hits += 1 if looks_paid(e["name"], e.get("group") or "") else 0
                     logo += 1 if e["attrs"].get("tvg-logo") else 0
                     tvg += 1 if e["attrs"].get("tvg-id") else 0
                     k = dup_key(e["name"], e["attrs"].get("tvg-country", ""))
@@ -588,6 +595,13 @@ class Engine:
         reviewed = bool(data.get("reviewedByAdmin"))
         rights_verified = bool(data.get("sourceRightsVerified"))
         approved = bool(data.get("approved")) and reviewed and rights_verified
+        # Free-only playlists are approved automatically (see auto_approve.py);
+        # any paid channel keeps the repository in Review for the admin.
+        if not hasattr(self, "_auto_free"):
+            self._auto_free = self.config().get("autoApproveFree", True) is not False
+        auto = not approved and auto_ok(self._auto_free, data, paid_hits, tested, working)
+        if auto:
+            approved = True
         if tested == 0 or working == 0:
             approved = False
 
@@ -600,11 +614,12 @@ class Engine:
             "approved": approved, "quality": quality, "entries": entries, "duplicates": dupes,
             "tested": tested, "working": working, "playlistsFetched": fetched, "playlistsFailed": failed,
             "failCount": fail_count, "status": status, "lastSync": self.SERVER,
-            "reviewRequired": not approved,
+            "reviewRequired": not approved, "autoApproved": auto, "paidHits": paid_hits,
         }, merge=True)
         if status != old:
             reason = (f"failed {fail_count} syncs in a row" if status == "quarantined"
                       else "admin approval/rights review required" if status == "review"
+                      else "auto-approved: free channels only, streams working" if auto
                       else "playlist sync")
             self.event(ref, old, status, reason)
 
