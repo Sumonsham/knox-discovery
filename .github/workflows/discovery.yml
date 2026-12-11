@@ -9,7 +9,7 @@ on:
         description: "Which job to run"
         type: choice
         default: due
-        options: [due, all, discovery, activity, playlists, recheck, health, dramas, movies]
+        options: [due, all, discovery, activity, playlists, recheck, health, dramas, movies, logos]
 
 permissions:
   contents: write   # only for the keep-alive commit below
