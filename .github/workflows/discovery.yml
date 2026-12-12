@@ -9,7 +9,7 @@ on:
         description: "Which job to run"
         type: choice
         default: due
-        options: [due, all, discovery, activity, playlists, recheck, health, dramas, movies, logos]
+        options: [due, all, discovery, activity, playlists, recheck, health, dramas, movies, logos, merge]
 
 permissions:
   contents: write   # only for the keep-alive commit below
@@ -47,6 +47,24 @@ jobs:
           YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           JOB: ${{ inputs.job || 'due' }}
         run: python -u discovery/run.py
+
+      # The merged playlist (out/knox.m3u) goes to the "merged" branch, replaced
+      # each time (no history build-up). Apps read it from raw.githubusercontent.
+      - name: Publish merged playlist
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f out/knox.m3u ]; then
+            cd out
+            git init -q -b merged
+            git config user.name "knox-bot"
+            git config user.email "knox-bot@users.noreply.github.com"
+            git add knox.m3u
+            git commit -qm "merged playlist $(date -u +%F-%H%M)"
+            git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" merged
+            echo "merged playlist published"
+          fi
 
       # GitHub pauses scheduled workflows in public repos after 60 days without
       # activity. Touch a file at most once every 30 days to stay alive.
