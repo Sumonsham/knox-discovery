@@ -42,7 +42,7 @@ def main():
         todo = jobs
     elif job in jobs:
         todo = [job]
-    elif job in ("health", "dramas", "movies", "logos"):
+    elif job in ("health", "dramas", "movies", "logos", "merge"):
         todo = []  # only that job
     else:
         todo = [j for j in jobs if engine.due(cfg, j)]
@@ -70,6 +70,20 @@ def main():
             summary, ok = str(e)[:200], False
         engine.history("health", started, ok, summary)
         print(f"[health] {summary}", flush=True)
+
+    # One merged playlist of all free GitHub playlists (every 6 h): phones and
+    # TVs load one file instead of hundreds.
+    if job in ("due", "all", "merge"):
+        import merge
+        if job != "due" or merge.due(db):
+            from datetime import datetime, timezone
+            started = datetime.now(timezone.utc)
+            try:
+                summary, ok = merge.run(db, firestore.SERVER_TIMESTAMP), True
+            except Exception as e:  # logged, never crashes the run
+                summary, ok = str(e)[:200], False
+            engine.history("merge", started, ok, summary)
+            print(f"[merge] {summary}", flush=True)
 
     # Real channel logos, once a week (iptv-org open logo database).
     if job in ("due", "all", "logos"):
