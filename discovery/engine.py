@@ -47,8 +47,13 @@ UTC = timezone.utc
 # Keep each scheduled run bounded. Remaining repositories are picked up by
 # the next scheduled run; this avoids one huge first-run batch timing out.
 MAX_DISCOVERY_REPOS_PER_RUN = 8
-MAX_ACTIVITY_REPOS_PER_RUN = 15
-MAX_PLAYLIST_REPOS_PER_RUN = 15
+# More repositories per run (was 15, so going round all of them took days);
+# a time budget stops a job early so the 28-minute run never times out — the
+# cursor makes the next run continue where this one stopped.
+MAX_ACTIVITY_REPOS_PER_RUN = 80
+MAX_PLAYLIST_REPOS_PER_RUN = 60
+ACTIVITY_BUDGET_S = 5 * 60
+PLAYLIST_BUDGET_S = 12 * 60
 MAX_PLAYLIST_FILES_PER_REPO = 5
 MAX_STREAM_TESTS_PER_REPO = 3
 MAX_PLAYLIST_CHARS = 2_000_000
@@ -459,7 +464,13 @@ class Engine:
         docs = self._rotated_batch(query, "activityCursor", MAX_ACTIVITY_REPOS_PER_RUN)
         total = len(docs)
         self.log(f"[activity] checking {total} repositories (per-run limit {MAX_ACTIVITY_REPOS_PER_RUN})")
+        t0 = time.monotonic()
+        done = 0
         for index, d in enumerate(docs, 1):
+            if time.monotonic() - t0 > ACTIVITY_BUDGET_S:
+                self.log(f"[activity] time budget reached after {done} repositories; the next run continues")
+                break
+            done += 1
             name = (d.to_dict() or {}).get("fullName", d.id)
             self.log(f"[activity] repository {index}/{total}: {name}")
             try:
@@ -468,7 +479,7 @@ class Engine:
                 self.log(f"[activity] skipped {name}: {str(e)[:180]}")
             finally:
                 self._save_cursor("activityCursor", d.id)
-        return f"{total} repositories checked; batch cursor saved for next run"
+        return f"{done}/{total} repositories checked; batch cursor saved for next run"
 
     def inspect(self, ref, data):
         full = data["fullName"]
@@ -523,19 +534,29 @@ class Engine:
         docs = sorted(docs, key=lambda d: -(d.to_dict().get("activity") or 0))  # active first
         total = len(docs)
         self.log(f"[playlists] syncing {total} repositories (per-run limit {MAX_PLAYLIST_REPOS_PER_RUN})")
+        t0 = time.monotonic()
+        done = 0
         for index, d in enumerate(docs, 1):
-            self.log(f"[playlists] repository {index}/{total}: {(d.to_dict() or {}).get('fullName', d.id)}")
-            data = d.to_dict()
-            if data.get("playlists") is None:
-                self.inspect(d.reference, data)
-                data = d.reference.get().to_dict()
+            if time.monotonic() - t0 > (PLAYLIST_BUDGET_S // 2 if only_quarantined else PLAYLIST_BUDGET_S):
+                self.log(f"[playlists] time budget reached after {done} repositories; the next run continues")
+                break
+            done += 1
+            data = d.to_dict() or {}
+            # (Before: `name` was not defined here, so the first repository with
+            # a problem crashed the whole job and the rest were never synced.
+            # The inspect() call was also outside the try.)
+            name = data.get("fullName", d.id)
+            self.log(f"[playlists] repository {index}/{total}: {name}")
             try:
+                if data.get("playlists") is None:
+                    self.inspect(d.reference, data)
+                    data = d.reference.get().to_dict() or {}
                 self.sync_repo(d.reference, data, sample)
             except Exception as e:
                 self.log(f"[playlists] skipped {name}: {str(e)[:180]}")
             finally:
                 self._save_cursor(cursor_key, d.id)
-        return f"{total} repositories synced; batch cursor saved for next run"
+        return f"{done}/{total} repositories synced; batch cursor saved for next run"
 
     def sync_repo(self, ref, data, sample):
         full, branch = data["fullName"], data.get("branch") or "main"
