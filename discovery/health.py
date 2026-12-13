@@ -11,7 +11,24 @@ Same rules as the admin app's Insights tab.
 """
 from datetime import timedelta
 
-from engine import check_stream
+import requests
+
+
+def _gone(url: str) -> bool:
+    """True only when the link is surely gone: the server does not exist /
+    refuses, or answers 404 / 410 / 5xx. A refusal (401 / 403 / 451) or a
+    timeout is NOT proof: GitHub's servers are abroad and many Indian streams
+    refuse them while they play in India."""
+    try:
+        r = requests.get(url, timeout=(10, 10), stream=True, headers={"User-Agent": "Mozilla/5.0"})
+        r.close()
+        return r.status_code in (404, 410) or r.status_code >= 500
+    except requests.exceptions.Timeout:
+        return False
+    except requests.exceptions.ConnectionError:
+        return True
+    except Exception:
+        return False
 
 AUTO_SHARE = 0.8
 AUTO_MIN = 3
@@ -49,7 +66,7 @@ def run_health(engine, sample, now):
         tried = list(urls.get(k) or [])[:3]
         if not tried:
             return False
-        return all(check_stream(u) == "failed" for u in tried)
+        return all(_gone(u) for u in tried)
 
     auto, kept = set(), 0
     if n > 0:
