@@ -1,15 +1,17 @@
 """Knox TV — GitHub IPTV discovery engine (cloud runner for GitHub Actions).
 
 Same rules as the app's lib/services/github_discovery/discovery_engine.dart:
-  * discovers repositories by search (no fixed list), records metadata;
+  * searches broad IPTV terms plus Indian-language and Indian-network terms;
+  * classifies Indian channel candidates independently of stream host country;
+  * discovers repositories, records activity and quality metadata;
   * Activity score + Quality score;
   * statuses: active / watchlist / review / quarantined / archived / blocked;
-  * every discovered repository starts in review; no automatic licensing assumptions;
-  * sources are enabled only after explicit admin review and rights verification;
+  * Free / Paid / Unknown are metadata labels; paid entries are not dropped;
+  * geo/access-restricted entries remain listed and are not used to quarantine a repo by themselves;
   * ETag caching, rate-limit handling, retries with exponential back-off;
   * real validation: manifest -> media playlist -> newest segment bytes;
   * every status change is written to gh_repos/{id}/events (history is kept);
-  * usable playlists of active/watchlist repos become shared `sources`.
+  * playlists containing Indian candidates become shared `sources`.
 """
 from __future__ import annotations
 
@@ -25,39 +27,33 @@ from urllib.parse import quote, urljoin
 
 import requests
 
-try:
-    from auto_approve import auto_ok, looks_paid
-except ImportError:  # run as a package
-    from .auto_approve import auto_ok, looks_paid
+from indian_channels import classify_channel
 
-
-QUERIES = [
+BASE_QUERIES = [
     "iptv m3u",
     "iptv playlist m3u8",
     "free-to-air iptv",
     "india iptv",
+    "Indian premium TV playlist",
+    "Indian subscription TV M3U",
+    "licensed Indian TV channels playlist",
     "bangla iptv",
     "hindi iptv",
     "topic:iptv",
     "topic:m3u",
 ]
+INDIAN_LANGUAGES = [
+    "Assamese", "Bengali", "Bodo", "Dogri", "Gujarati", "Hindi", "Kannada",
+    "Kashmiri", "Konkani", "Maithili", "Malayalam", "Manipuri", "Marathi",
+    "Nepali", "Odia", "Punjabi", "Sanskrit", "Santali", "Sindhi", "Tamil",
+    "Telugu", "Urdu", "Bhojpuri", "Chhattisgarhi", "Haryanvi", "Khasi",
+    "Mizo", "Rajasthani", "Tulu",
+]
+QUERIES = BASE_QUERIES + [f"{language} IPTV M3U" for language in INDIAN_LANGUAGES] + [
+    "Indian regional TV playlist", "Zee India M3U", "Indian TV network playlist",
+]
 
 UTC = timezone.utc
-
-# Keep each scheduled run bounded. Remaining repositories are picked up by
-# the next scheduled run; this avoids one huge first-run batch timing out.
-MAX_DISCOVERY_REPOS_PER_RUN = 8
-# More repositories per run (was 15, so going round all of them took days);
-# a time budget stops a job early so the 28-minute run never times out — the
-# cursor makes the next run continue where this one stopped.
-MAX_ACTIVITY_REPOS_PER_RUN = 80
-MAX_PLAYLIST_REPOS_PER_RUN = 60
-ACTIVITY_BUDGET_S = 5 * 60
-PLAYLIST_BUDGET_S = 12 * 60
-MAX_PLAYLIST_FILES_PER_REPO = 5
-MAX_STREAM_TESTS_PER_REPO = 3
-MAX_PLAYLIST_CHARS = 2_000_000
-MAX_ENTRIES_PER_REPO = 5_000
 
 
 def now() -> datetime:
@@ -93,10 +89,11 @@ def activity_score(pushed_at, release_at=None, stars=0, forks=0, has_license=Fal
     return max(0, min(100, s))
 
 
-def quality_score(entries, with_logo, with_tvg, dupes, tested, working) -> int:
+def quality_score(entries, with_logo, with_tvg, paid_hits, dupes, tested, working) -> int:
     if entries == 0:
         return 0
-    live = 0.0 if tested == 0 else working / tested
+    live = 0.5 if tested == 0 else working / tested
+    # Paid is an access label, not a playlist-quality defect.
     s = 55 * live + 15 * (with_logo / entries) + 15 * (with_tvg / entries) + 15 * (1 - dupes / entries)
     return max(0, min(100, round(s)))
 
@@ -110,7 +107,7 @@ def next_status(current, archived, approved, activity, fail_count, admin_force_a
         return "quarantined"
     if not approved:
         return "review"
-    # Approved by the admin by hand: active even with low activity (same rule as the app).
+    # The admin approved it by hand: active even with low activity (same as the app).
     if admin_force_active:
         return "active"
     if activity < 20:
@@ -134,7 +131,7 @@ def fnv1a(s: str) -> str:
 
 
 def dup_key(name: str, country: str) -> str:
-    # Same channel key as the app (classify.py / lib/core/classify.dart).
+    # Same rule as the app (classify.py / classify.dart).
     from classify import dup_key as _k
     return _k(name, country)
 
@@ -143,7 +140,7 @@ _ATTR = re.compile(r'([\w-]+)="([^"]*)"')
 
 
 def parse_m3u(text: str):
-    """Returns (epg_url, entries). Each entry: dict(name, attrs, url, group, referrer, ua)."""
+    """Returns all playable entries, including entries marked geo/access restricted."""
     epg, out = None, []
     attrs = name = ref = ua = grp = None
     for raw in text.splitlines():
@@ -217,7 +214,7 @@ class GitHub:
         self.sent = 0
 
     def save(self):
-        os.makedirs(os.path.dirname(self.cache_path) or ".", exist_ok=True)
+        os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
         # keep the cache bounded
         if len(self.cache) > 3000:
             for k in list(self.cache)[: len(self.cache) - 3000]:
@@ -225,7 +222,7 @@ class GitHub:
         with open(self.cache_path, "w", encoding="utf-8") as f:
             json.dump(self.cache, f)
 
-    def get(self, url: str, retries: int = 2):
+    def get(self, url: str, retries: int = 3):
         """Returns (text, changed)."""
         cached = self.cache.get(url)
         delay = 2
@@ -233,7 +230,7 @@ class GitHub:
             headers = {"If-None-Match": cached["etag"]} if cached else {}
             try:
                 self.sent += 1
-                r = self.s.get(url, headers=headers, timeout=(8, 15))
+                r = self.s.get(url, headers=headers, timeout=30)
             except requests.RequestException:
                 if attempt >= retries:
                     raise
@@ -245,8 +242,8 @@ class GitHub:
             if r.status_code in (403, 429) and r.headers.get("x-ratelimit-remaining") == "0":
                 reset = int(r.headers.get("x-ratelimit-reset", "0") or 0)
                 wait = reset - time.time()
-                if 0 < wait <= 30:  # only wait briefly; next scheduled run can retry
-                    time.sleep(wait + 1)
+                if 0 < wait <= 120:  # short wait: sleep it off
+                    time.sleep(wait + 2)
                     continue
                 raise RateLimited(f"GitHub rate limit until {datetime.fromtimestamp(reset, UTC).isoformat()}")
             if r.status_code >= 500 and attempt < retries:
@@ -271,7 +268,7 @@ def _peek(url, headers, max_bytes=65536, rng=False):
     h = dict(headers)
     if rng:
         h["Range"] = "bytes=0-4095"
-    r = requests.get(url, headers=h, timeout=(5, 5), stream=True)
+    r = requests.get(url, headers=h, timeout=(10, 8), stream=True)
     data = b""
     try:
         for chunk in r.iter_content(8192):
@@ -284,7 +281,7 @@ def _peek(url, headers, max_bytes=65536, rng=False):
 
 
 def check_stream(url: str, referrer=None, ua=None) -> str:
-    """WORKING / DEGRADED / FAILED — never 'working' on HTTP 200 alone."""
+    """WORKING / DEGRADED / FAILED / RESTRICTED; never trust HTTP 200 alone."""
     if not url.startswith("http"):
         return "unknown"
     headers = {"User-Agent": ua or "Mozilla/5.0 KnoxTV"}
@@ -293,7 +290,9 @@ def check_stream(url: str, referrer=None, ua=None) -> str:
     t0 = time.time()
     try:
         code, ct, body = _peek(url, headers)
-        if code in (401, 403, 410) or code >= 400:
+        if code in (403, 451):
+            return "restricted"
+        if code in (401, 410) or code >= 400:
             return "failed"
         if "<MPD" in body:
             return "working"
@@ -314,6 +313,8 @@ def check_stream(url: str, referrer=None, ua=None) -> str:
                 return "failed"
             media_url = urljoin(url, variant)
             c2, _, b2 = _peek(media_url, headers)
+            if c2 in (403, 451):
+                return "restricted"
             if c2 >= 400 or not b2.lstrip().startswith("#EXTM3U"):
                 return "degraded"
             media = b2
@@ -323,6 +324,8 @@ def check_stream(url: str, referrer=None, ua=None) -> str:
         if not segs:
             return "failed"
         c3, _, _ = _peek(urljoin(media_url, segs[-1]), headers, max_bytes=4096, rng=True)
+        if c3 in (403, 451):
+            return "restricted"
         if c3 >= 400:
             return "degraded"
         return "degraded" if time.time() - t0 > 4 else "working"
@@ -335,9 +338,7 @@ def check_stream(url: str, referrer=None, ua=None) -> str:
 class Engine:
     def __init__(self, db, gh: GitHub, log=print):
         from firebase_admin import firestore as fs
-        from google.cloud.firestore_v1.base_query import FieldFilter
 
-        self.FieldFilter = FieldFilter
         self.db = db
         self.gh = gh
         self.log = log
@@ -354,6 +355,7 @@ class Engine:
             "activity": cfg.get("activityHours", 6),
             "playlists": cfg.get("playlistHours", 6),
             "recheck": cfg.get("recheckHours", 2),
+            "merge": cfg.get("mergeHours", 6),
         }[job]
         last = (cfg.get("lastRun") or {}).get(job)
         return last is None or now() - last >= timedelta(hours=hours) - timedelta(minutes=10)
@@ -390,10 +392,7 @@ class Engine:
     # ---------------------------------------------------- 1. discovery
     def discover(self, sample, queries=None):
         seen, added = set(), 0
-        queries = queries or QUERIES
-        self.log(f"[discovery] starting; max new repositories this run: {MAX_DISCOVERY_REPOS_PER_RUN}")
-        for q_index, q in enumerate(queries, 1):
-            self.log(f"[discovery] GitHub search {q_index}/{len(queries)}: {q}")
+        for q in (queries or QUERIES):
             url = f"https://api.github.com/search/repositories?q={quote(q)}&sort=updated&order=desc&per_page=30"
             for r in self.gh.json(url).get("items", []):
                 full = r.get("full_name")
@@ -407,79 +406,24 @@ class Engine:
                          "failCount": 0, "activity": None, "discoveredAt": self.SERVER})
                 self.event(ref, "", "review", f'discovered by search "{q}"')
                 added += 1
-                self.log(f"[discovery] added {added}: {full}")
-                if added >= MAX_DISCOVERY_REPOS_PER_RUN:
+                if added >= 60:
                     break
-            if added >= MAX_DISCOVERY_REPOS_PER_RUN:
-                self.log("[discovery] per-run discovery limit reached; remaining search work deferred")
+            if added >= 60:
                 break
-            time.sleep(2)  # GitHub Search API rate pacing
-
-        pending = list(self.db.collection("gh_repos")
-                       .where(filter=self.FieldFilter("activity", "==", None))
-                       .limit(MAX_DISCOVERY_REPOS_PER_RUN).get())
-        total = len(pending)
-        self.log(f"[discovery] inspecting {total} pending repositories")
-        for index, d in enumerate(pending, 1):
-            data = d.to_dict()
-            name = data.get("fullName", d.id)
-            self.log(f"[discovery] repository {index}/{total}: {name}")
-            try:
-                self.inspect(d.reference, data)
-                fresh = d.reference.get()
-                self.sync_repo(fresh.reference, fresh.to_dict() or {}, sample)
-                self.log(f"[discovery] completed {index}/{total}: {name}")
-            except Exception as e:
-                self.log(f"[discovery] repository skipped: {name}: {str(e)[:180]}")
-        return f"{added} new repositories; {total} pending repositories processed"
-
-    def _rotated_batch(self, query, cursor_key, limit):
-        """Return a bounded batch, rotating through document IDs between runs."""
-        docs = sorted(query.get(), key=lambda d: d.id)
-        if not docs:
-            return []
-        cfg_ref = self.db.collection("gh_meta").document("config")
-        cfg_doc = cfg_ref.get()
-        cursor = (cfg_doc.to_dict() or {}).get(cursor_key) if cfg_doc.exists else None
-        start = 0
-        if cursor:
-            for index, doc in enumerate(docs):
-                if doc.id > cursor:
-                    start = index
-                    break
-            else:
-                start = 0
-        return (docs[start:] + docs[:start])[:limit]
-
-    def _save_cursor(self, cursor_key, doc_id):
-        self.db.collection("gh_meta").document("config").set(
-            {cursor_key: doc_id}, merge=True
-        )
+            time.sleep(2)  # search API: 30 requests/minute with a token
+        for d in self.db.collection("gh_repos").where("activity", "==", None).limit(60).get():
+            self.inspect(d.reference, d.to_dict())
+            fresh = d.reference.get()
+            self.sync_repo(fresh.reference, fresh.to_dict(), sample)
+        return f"{added} new repositories"
 
     # ---------------------------------------------------- 2. activity
     def activity(self):
-        query = self.db.collection("gh_repos").where(
-            filter=self.FieldFilter("status", "in", ["active", "watchlist", "review", "quarantined"])
-        )
-        docs = self._rotated_batch(query, "activityCursor", MAX_ACTIVITY_REPOS_PER_RUN)
-        total = len(docs)
-        self.log(f"[activity] checking {total} repositories (per-run limit {MAX_ACTIVITY_REPOS_PER_RUN})")
-        t0 = time.monotonic()
-        done = 0
-        for index, d in enumerate(docs, 1):
-            if time.monotonic() - t0 > ACTIVITY_BUDGET_S:
-                self.log(f"[activity] time budget reached after {done} repositories; the next run continues")
-                break
-            done += 1
-            name = (d.to_dict() or {}).get("fullName", d.id)
-            self.log(f"[activity] repository {index}/{total}: {name}")
-            try:
-                self.inspect(d.reference, d.to_dict() or {})
-            except Exception as e:
-                self.log(f"[activity] skipped {name}: {str(e)[:180]}")
-            finally:
-                self._save_cursor("activityCursor", d.id)
-        return f"{done}/{total} repositories checked; batch cursor saved for next run"
+        n = 0
+        for d in self.db.collection("gh_repos").where("status", "in", ["active", "watchlist", "review", "quarantined"]).get():
+            self.inspect(d.reference, d.to_dict())
+            n += 1
+        return f"{n} repositories checked"
 
     def inspect(self, ref, data):
         full = data["fullName"]
@@ -509,11 +453,8 @@ class Engine:
             except Exception:
                 pass
         old = data.get("status") or "review"
-        admin_approved = (bool(data.get("approved")) and bool(data.get("reviewedByAdmin"))
-                          and bool(data.get("sourceRightsVerified"))) or (
-                              bool(data.get("approved")) and bool(data.get("autoApproved")))  # free-only auto approval
-        status = next_status(old, archived, admin_approved, act, int(data.get("failCount") or 0),
-                             bool(data.get("adminForceActive")))
+        status = next_status(old, archived, bool(data.get("approved")), act, int(data.get("failCount") or 0),
+                         bool(data.get("adminForceActive")))
         ref.set({
             "url": m.get("html_url") or data.get("url"), "branch": branch, "license": license_, "archived": archived,
             "stars": m.get("stargazers_count"), "forks": m.get("forks_count"),
@@ -527,155 +468,113 @@ class Engine:
 
     # ---------------------------------------------------- 3. playlists + validation
     def sync_all(self, sample, only_quarantined):
-        q = (self.db.collection("gh_repos").where(filter=self.FieldFilter("status", "==", "quarantined")) if only_quarantined
-             else self.db.collection("gh_repos").where(filter=self.FieldFilter("status", "in", ["active", "watchlist", "review"])))
-        cursor_key = "recheckCursor" if only_quarantined else "playlistsCursor"
-        docs = self._rotated_batch(q, cursor_key, MAX_PLAYLIST_REPOS_PER_RUN)
-        docs = sorted(docs, key=lambda d: -(d.to_dict().get("activity") or 0))  # active first
-        total = len(docs)
-        self.log(f"[playlists] syncing {total} repositories (per-run limit {MAX_PLAYLIST_REPOS_PER_RUN})")
-        t0 = time.monotonic()
-        done = 0
-        for index, d in enumerate(docs, 1):
-            if time.monotonic() - t0 > (PLAYLIST_BUDGET_S // 2 if only_quarantined else PLAYLIST_BUDGET_S):
-                self.log(f"[playlists] time budget reached after {done} repositories; the next run continues")
-                break
-            done += 1
-            data = d.to_dict() or {}
-            # (Before: `name` was not defined here, so the first repository with
-            # a problem crashed the whole job and the rest were never synced.
-            # The inspect() call was also outside the try.)
-            name = data.get("fullName", d.id)
-            self.log(f"[playlists] repository {index}/{total}: {name}")
-            try:
-                if data.get("playlists") is None:
-                    self.inspect(d.reference, data)
-                    data = d.reference.get().to_dict() or {}
-                self.sync_repo(d.reference, data, sample)
-            except Exception as e:
-                self.log(f"[playlists] skipped {name}: {str(e)[:180]}")
-            finally:
-                self._save_cursor(cursor_key, d.id)
-        return f"{done}/{total} repositories synced; batch cursor saved for next run"
+        q = (self.db.collection("gh_repos").where("status", "==", "quarantined") if only_quarantined
+             else self.db.collection("gh_repos").where("status", "in", ["active", "watchlist", "review"]))
+        docs = sorted(q.get(), key=lambda d: -(d.to_dict().get("activity") or 0))  # active first
+        for d in docs:
+            data = d.to_dict()
+            if data.get("playlists") is None:
+                self.inspect(d.reference, data)
+                data = d.reference.get().to_dict()
+            self.sync_repo(d.reference, data, sample)
+        return f"{len(docs)} repositories synced"
 
     def sync_repo(self, ref, data, sample):
         full, branch = data["fullName"], data.get("branch") or "main"
-        self.log(f"[playlist-sync] {full}: starting")
-        paths = (data.get("playlists") or [])[:MAX_PLAYLIST_FILES_PER_REPO]
-        entries = logo = tvg = fetched = failed = dupes = paid_hits = 0
+        paths = (data.get("playlists") or [])[:10]
+        entries = indian_hits = logo = tvg = paid = free_hits = unknown_hits = fetched = failed = dupes = 0
         keys, candidates, usable = set(), [], {}
-        for path_index, path in enumerate(paths, 1):
-            if entries >= MAX_ENTRIES_PER_REPO:
-                self.log(f"[playlist-sync] {full}: entry safety cap reached ({MAX_ENTRIES_PER_REPO})")
-                break
-            self.log(f"[playlist-sync] {full}: playlist {path_index}/{len(paths)}: {path}")
+        for path in paths:
             raw = f"https://raw.githubusercontent.com/{full}/{branch}/{'/'.join(quote(p, safe="!*'()") for p in path.split('/'))}"
             try:
                 body, _ = self.gh.get(raw)
-                if len(body) > MAX_PLAYLIST_CHARS or not body.lstrip().startswith("#EXTM3U"):
+                if not body.lstrip().startswith("#EXTM3U"):
                     failed += 1
-                    self.log(f"[playlist-sync] {full}: rejected oversized or invalid playlist: {path}")
                     continue
                 fetched += 1
                 _, items = parse_m3u(body)
-                added_from_file = 0
+                playlist_counts = {"indianChannels": 0, "freeChannels": 0, "paidChannels": 0, "unknownChannels": 0}
                 for e in items:
-                    if entries >= MAX_ENTRIES_PER_REPO:
-                        break
                     entries += 1
-                    paid_hits += 1 if looks_paid(e["name"], e.get("group") or "") else 0
+                    group = e.get("group") or e["attrs"].get("tvg-category") or e["attrs"].get("category") or ""
+                    classification = classify_channel(e["name"], e["attrs"], group)
+                    if not classification["isIndian"]:
+                        continue
+                    indian_hits += 1
+                    playlist_counts["indianChannels"] += 1
                     logo += 1 if e["attrs"].get("tvg-logo") else 0
                     tvg += 1 if e["attrs"].get("tvg-id") else 0
+                    tier = classification["accessTier"]
+                    if tier == "paid":
+                        paid += 1
+                        playlist_counts["paidChannels"] += 1
+                    elif tier == "free":
+                        free_hits += 1
+                        playlist_counts["freeChannels"] += 1
+                    else:
+                        unknown_hits += 1
+                        playlist_counts["unknownChannels"] += 1
                     k = dup_key(e["name"], e["attrs"].get("tvg-country", ""))
                     if k in keys:
                         dupes += 1
                     keys.add(k)
                     if e["url"].startswith("http"):
                         candidates.append(e)
-                        added_from_file += 1
-                if added_from_file:
-                    usable[raw] = added_from_file
-            except Exception as e:
+                if playlist_counts["indianChannels"]:
+                    usable[raw] = playlist_counts
+            except Exception:
                 failed += 1
-                self.log(f"[playlist-sync] {full}: playlist failed {path}: {str(e)[:140]}")
-
-        # Deterministic sampling makes repeated validation easier to compare.
-        random.Random(full).shuffle(candidates)
-        tested = working = 0
-        test_candidates = candidates[:min(max(int(sample), 1), MAX_STREAM_TESTS_PER_REPO)]
-        for test_index, e in enumerate(test_candidates, 1):
-            self.log(f"[stream-check] {full}: test {test_index}/{len(test_candidates)}: {e['name']}")
-            result = check_stream(e["url"], e.get("referrer"), e.get("ua"))
+        random.shuffle(candidates)
+        tested = working = restricted = 0
+        for e in candidates[:sample]:
+            s = check_stream(e["url"], e.get("referrer"), e.get("ua"))
             tested += 1
-            working += 1 if result in ("working", "degraded") else 0
-
-        quality = quality_score(entries, logo, tvg, dupes, tested, working)
-        # Only playlists that cannot be fetched at all count as broken. The
-        # stream test runs on GitHub's servers abroad, where many Indian streams
-        # refuse or time out although they play in India: a failed test must
-        # not quarantine a repository (that switched working channels off).
+            working += 1 if s in ("working", "degraded") else 0
+            restricted += 1 if s == "restricted" else 0
+        quality = quality_score(indian_hits, logo, tvg, paid, dupes, tested, working)
+        # Only a playlist that cannot be fetched at all counts as broken. Stream
+        # tests run from GitHub's servers abroad: Indian streams often refuse or
+        # time out there while they play fine in India, so they never quarantine
+        # a repo (that used to switch off working playlists for everyone).
         broken = bool(paths) and fetched == 0
         fail_count = int(data.get("failCount") or 0) + 1 if broken else 0
-
-        # No automatic approval. Admin must explicitly confirm both approval and
-        # rights to redistribute/use the source. A stream test is not a license.
-        reviewed = bool(data.get("reviewedByAdmin"))
-        rights_verified = bool(data.get("sourceRightsVerified"))
-        approved = bool(data.get("approved")) and reviewed and rights_verified
-        # The admin's own approval (with rights confirmed) is never undone by
-        # the stream test from abroad; that test only decides auto-approval.
-        admin_ok = approved
-        # Free-only playlists are approved automatically (see auto_approve.py);
-        # any paid channel keeps the repository in Review for the admin.
-        if not hasattr(self, "_auto_free"):
-            self._auto_free = self.config().get("autoApproveFree", True) is not False
-        auto = not approved and auto_ok(self._auto_free, data, paid_hits, tested, working)
-        if auto:
-            approved = True
-        if not admin_ok and (tested == 0 or working == 0):
-            approved = False
-
+        approved = bool(data.get("approved"))
+        # A paid-channel candidate needs the Admin Panel's explicit approval
+        # and rights confirmation; a stream check is not permission to share it.
+        if paid > 0:
+            approved = approved and bool(data.get("reviewedByAdmin")) and bool(data.get("sourceRightsVerified"))
+        # New candidates remain in Review until the existing Admin UI approves them.
         old = data.get("status") or "review"
         status = next_status(old, bool(data.get("archived")), approved, int(data.get("activity") or 0), fail_count,
                              bool(data.get("adminForceActive")))
-        if not admin_ok and tested > 0 and working == 0 and status not in ("quarantined", "archived", "blocked"):
-            status = "review"
-
         ref.set({
-            "approved": approved, "quality": quality, "entries": entries, "duplicates": dupes,
+            "approved": approved, "quality": quality, "entries": entries, "indianHits": indian_hits,
+            "freeHits": free_hits, "paidHits": paid, "unknownHits": unknown_hits, "duplicates": dupes,
             "tested": tested, "working": working, "playlistsFetched": fetched, "playlistsFailed": failed,
             "failCount": fail_count, "status": status, "lastSync": self.SERVER,
-            "reviewRequired": not approved, "autoApproved": auto, "paidHits": paid_hits,
         }, merge=True)
         if status != old:
             reason = (f"failed {fail_count} syncs in a row" if status == "quarantined"
-                      else "admin approval/rights review required" if status == "review"
-                      else "auto-approved: free channels only, streams working" if auto
-                      else "playlist sync")
+                      else "recovered" if old == "quarantined" else "playlist sync")
             self.event(ref, old, status, reason)
-
-        # Candidate source records are retained disabled until explicit admin
-        # approval + rights verification + successful stream validation.
-        can_enable = approved and serves_users(status) and (admin_ok or (tested > 0 and working > 0))
-        self.publish_sources(ref.id, full, usable, can_enable)
-        self.log(f"[playlist-sync] {full}: entries={entries}, tested={tested}, working={working}, sources={len(usable)}, status={status}, enabled={can_enable}")
+        self.publish_sources(ref.id, full, usable, serves_users(status))
 
     def publish_sources(self, repo_id, full, usable, enabled):
         keep = set()
-        for url, free in usable.items():
+        for url, counts in usable.items():
             sid = f"gh_{fnv1a(url)}"
             keep.add(sid)
             fname = requests.utils.unquote(url.rsplit("/", 1)[-1])
             self.db.collection("sources").document(sid).set({
                 "name": f"GitHub · {full} · {fname}", "type": "m3uUrl", "url": url, "enabled": enabled,
-                "origin": "github", "repo": repo_id, "freeChannels": free, "createdAt": self.SERVER,
+                "origin": "github", "repo": repo_id, **counts, "createdAt": self.SERVER,
             }, merge=True)
-        for d in self.db.collection("sources").where(filter=self.FieldFilter("repo", "==", repo_id)).get():
+        for d in self.db.collection("sources").where("repo", "==", repo_id).get():
             if d.id not in keep:
                 d.reference.update({"enabled": False})  # never delete history
 
     def set_sources_enabled(self, repo_id, on):
-        for d in self.db.collection("sources").where(filter=self.FieldFilter("repo", "==", repo_id)).get():
+        for d in self.db.collection("sources").where("repo", "==", repo_id).get():
             d.reference.update({"enabled": on})
 
 
